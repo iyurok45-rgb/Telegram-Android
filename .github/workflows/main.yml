@@ -19,7 +19,7 @@ jobs:
           echo '${{ secrets.GOOGLE_SERVICES_JSON }}' > TMessagesProj/google-services.json
           sed -i "s/APP_ID = [0-9]*;/APP_ID = ${{ secrets.TG_API_ID }};/" TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java
           sed -i 's/APP_HASH = "[^"]*";/APP_HASH = "${{ secrets.TG_API_HASH }}";/' TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java
-
+          sed -i -E 's/applicationId[ =]+"[^"]*"/applicationId "com.saikogram.app"/' TMessagesProj_App/build.gradle
       - name: Принять лицензии Android SDK
         run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
 
