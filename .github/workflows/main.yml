@@ -1,0 +1,34 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Ключи
+        run: |
+          echo '${{ secrets.GOOGLE_SERVICES_JSON }}' > TMessagesProj/google-services.json
+          sed -i "s/APP_ID = [0-9]*;/APP_ID = ${{ secrets.TG_API_ID }};/" TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java
+          sed -i 's/APP_HASH = "[^"]*";/APP_HASH = "${{ secrets.TG_API_HASH }}";/' TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java
+
+      - name: Принять лицензии Android SDK
+        run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
+
+      - name: Сборка
+        run: |
+          chmod +x gradlew
+          ./gradlew :TMessagesProj_App:assembleAfatDebug
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: "**/*.apk"
