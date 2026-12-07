@@ -51,6 +51,8 @@ jobs:
           import java.lang.reflect.Method;
           import java.nio.charset.StandardCharsets;
           import java.util.List;
+          import java.util.ArrayList;
+          import java.util.Collections;
           import java.util.TreeSet;
           import java.util.concurrent.CopyOnWriteArrayList;
 
@@ -234,6 +236,108 @@ jobs:
                   File d = new File(ApplicationLoader.applicationContext.getFilesDir(), "plugins");
                   d.mkdirs();
                   return d;
+              }
+
+              // Public API for the in-app Plugin Center.
+              // Listing files does not execute plugin JavaScript.
+              public static synchronized List<String> getInstalledPlugins() {
+                  List<String> result = new ArrayList<>();
+                  File[] files = pluginsDir().listFiles();
+                  if (files != null) {
+                      for (File f : files) {
+                          if (f.isFile() && f.getName().endsWith(".js")) {
+                              result.add(f.getName().substring(0, f.getName().length() - 3));
+                          }
+                      }
+                  }
+                  Collections.sort(result, String.CASE_INSENSITIVE_ORDER);
+                  return result;
+              }
+
+              // Call only after the user has explicitly approved running this plugin.
+              public static synchronized String installPluginFromUi(String name, String code) {
+                  if (name == null || !name.matches("[A-Za-z0-9_-]{1,40}")) {
+                      return "Invalid plugin name";
+                  }
+                  if (code == null || code.trim().isEmpty()) {
+                      return "Plugin code is empty";
+                  }
+                  if (code.length() > 262144) {
+                      return "Plugin is too large (max 256 KB)";
+                  }
+
+                  String fileName = name + ".js";
+                  File dir = pluginsDir();
+                  File target = new File(dir, fileName);
+                  File temp = new File(dir, fileName + ".tmp");
+                  File backup = new File(dir, fileName + ".bak");
+                  String fixedCode = fixText(code);
+                  boolean hadOld = target.exists();
+
+                  try {
+                      FileOutputStream out = new FileOutputStream(temp);
+                      try {
+                          out.write(fixedCode.getBytes(StandardCharsets.UTF_8));
+                          out.flush();
+                      } finally {
+                          out.close();
+                      }
+
+                      if (backup.exists() && !backup.delete()) {
+                          temp.delete();
+                          return "Cannot prepare backup file";
+                      }
+                      if (hadOld && !target.renameTo(backup)) {
+                          temp.delete();
+                          return "Cannot back up existing plugin";
+                      }
+                      if (!temp.renameTo(target)) {
+                          if (hadOld) backup.renameTo(target);
+                          temp.delete();
+                          return "Cannot save plugin file";
+                      }
+
+                      removePlugin(fileName);
+                      String error = loadPlugin(fileName, fixedCode);
+                      if (error != null) {
+                          target.delete();
+                          if (hadOld) {
+                              backup.renameTo(target);
+                              try {
+                                  InputStream in = new FileInputStream(target);
+                                  String oldCode;
+                                  try {
+                                      oldCode = readAll(in);
+                                  } finally {
+                                      in.close();
+                                  }
+                                  loadPlugin(fileName, oldCode);
+                              } catch (Throwable restoreError) {
+                                  err("restore " + fileName, restoreError);
+                              }
+                          }
+                          return error;
+                      }
+
+                      if (backup.exists()) backup.delete();
+                      return null;
+                  } catch (Throwable t) {
+                      temp.delete();
+                      err("install from UI", t);
+                      return shortErr(t);
+                  }
+              }
+
+              public static synchronized boolean uninstallPluginFromUi(String name) {
+                  if (name == null || !name.matches("[A-Za-z0-9_-]{1,40}")) {
+                      return false;
+                  }
+                  File file = new File(pluginsDir(), name + ".js");
+                  if (!file.isFile() || !file.delete()) {
+                      return false;
+                  }
+                  removePlugin(name + ".js");
+                  return true;
               }
 
               private static String fixText(String s) {
