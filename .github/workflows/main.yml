@@ -23,7 +23,6 @@ jobs:
           echo '${{ secrets.GOOGLE_SERVICES_JSON }}' > TMessagesProj/google-services.json
           sed -i "s/APP_ID = [0-9]*;/APP_ID = ${{ secrets.TG_API_ID }};/" TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java
           sed -i 's/APP_HASH = "[^"]*";/APP_HASH = "${{ secrets.TG_API_HASH }}";/' TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java
-          sed -i -E 's/applicationId[ =]+"[^"]*"/applicationId "com.saikogram.app"/' TMessagesProj_App/build.gradle
 
       - name: Создать файлы SaikoGram
         run: |
@@ -55,6 +54,8 @@ jobs:
 
           public class PluginManager {
               private static final String TAG = "SaikoGram";
+              private static final boolean DIAG = true;
+              private static volatile String lastError = "";
 
               private static class Plugin {
                   String file;
@@ -91,6 +92,14 @@ jobs:
               private static final List<Plugin> plugins = new CopyOnWriteArrayList<>();
               private static boolean loaded = false;
 
+              private static void err(String where, Throwable t) {
+                  String m = where + ": " + t;
+                  m = m.replace('\n', ' ').replace('\r', ' ');
+                  if (m.length() > 150) m = m.substring(0, 150);
+                  lastError = m;
+                  Log.e(TAG, m, t);
+              }
+
               private static String readAll(InputStream in) throws Exception {
                   ByteArrayOutputStream out = new ByteArrayOutputStream();
                   byte[] buf = new byte[4096];
@@ -104,12 +113,17 @@ jobs:
               private static synchronized void ensureLoaded() {
                   if (loaded) return;
                   Context ctx = ApplicationLoader.applicationContext;
-                  if (ctx == null) return;
+                  if (ctx == null) {
+                      lastError = "ctx null";
+                      return;
+                  }
                   loaded = true;
                   try {
                       AssetManager am = ctx.getAssets();
                       String[] names = am.list("plugins");
-                      if (names != null) {
+                      if (names == null || names.length == 0) {
+                          lastError = "no assets/plugins";
+                      } else {
                           for (String n : names) {
                               if (!n.endsWith(".js")) continue;
                               InputStream in = am.open("plugins/" + n);
@@ -121,7 +135,7 @@ jobs:
                           }
                       }
                   } catch (Throwable t) {
-                      Log.e(TAG, "assets load error", t);
+                      err("assets", t);
                   }
                   try {
                       File[] files = new File(ctx.getFilesDir(), "plugins").listFiles();
@@ -137,7 +151,7 @@ jobs:
                           }
                       }
                   } catch (Throwable t) {
-                      Log.e(TAG, "files load error", t);
+                      err("files", t);
                   }
               }
 
@@ -158,10 +172,11 @@ jobs:
                           plugins.add(pl);
                           Log.d(TAG, "plugin loaded: " + file);
                       } else {
-                          Log.w(TAG, file + ": register() was not called");
+                          lastError = file + ": register() not called";
+                          Log.w(TAG, lastError);
                       }
                   } catch (Throwable t) {
-                      Log.e(TAG, "plugin error " + file, t);
+                      err("load " + file, t);
                   } finally {
                       org.mozilla.javascript.Context.exit();
                   }
@@ -172,7 +187,7 @@ jobs:
                   try {
                       ensureLoaded();
                   } catch (Throwable t) {
-                      return text;
+                      err("ensureLoaded", t);
                   }
                   String result = text;
                   for (Plugin p : plugins) {
@@ -187,10 +202,14 @@ jobs:
                               }
                           }
                       } catch (Throwable t) {
-                          Log.e(TAG, "hook error in " + p.file, t);
+                          err("hook " + p.file, t);
                       } finally {
                           org.mozilla.javascript.Context.exit();
                       }
+                  }
+                  if (DIAG) {
+                      result = result + " [SG:" + plugins.size()
+                              + (lastError.isEmpty() ? "" : " ERR " + lastError) + "]";
                   }
                   return result;
               }
@@ -208,9 +227,13 @@ jobs:
           EOF
 
           cat > patch.py << 'EOF'
+          import os
           import re
           import sys
           import pathlib
+
+          PKG = "com.saikogram.app"
+          NAME = "SaikoGram"
 
 
           def die(msg):
@@ -218,6 +241,7 @@ jobs:
               sys.exit(1)
 
 
+          # 1. Хук отправки сообщений
           p = pathlib.Path("TMessagesProj/src/main/java/org/telegram/messenger/SendMessagesHelper.java")
           s = p.read_text(encoding="utf-8")
           m = re.search(
@@ -233,8 +257,9 @@ jobs:
           )
           s = s[: m.end()] + hook + s[m.end():]
           p.write_text(s, encoding="utf-8")
-          print("хук отправки добавлен")
+          print("хук отправки добавлен, строка:", s[: m.start()].count("\n") + 1)
 
+          # 2. Движок JavaScript (Rhino)
           p = pathlib.Path("TMessagesProj/build.gradle")
           s = p.read_text(encoding="utf-8")
           m = re.search(r"^dependencies\s*\{", s, re.M)
@@ -244,28 +269,50 @@ jobs:
           p.write_text(s, encoding="utf-8")
           print("Rhino подключён")
 
-          p = pathlib.Path("TMessagesProj/src/main/res/values/strings.xml")
-          s = p.read_text(encoding="utf-8")
-          s2, n = re.subn(r'(<string name="AppName"[^>]*>)[^<]*(</string>)', r"\1SaikoGram\2", s)
-          if n == 0:
-              print("ПРЕДУПРЕЖДЕНИЕ: AppName не найден, название не изменено")
-          else:
-              p.write_text(s2, encoding="utf-8")
-              print("название изменено")
+          # 3. Имя пакета и название приложения во всех gradle-файлах
+          files = []
+          for root, dirs, names in os.walk("."):
+              dirs[:] = [d for d in dirs if d not in (".git", "jni", "build", ".gradle")]
+              for n in names:
+                  if n.endswith(".gradle") or n.endswith(".gradle.kts"):
+                      files.append(pathlib.Path(root) / n)
+
+          for gp in files:
+              s = gp.read_text(encoding="utf-8")
+              o = s
+              s = re.sub(
+                  r"(applicationId\s*=?\s*)([\"'])[^\"']*\2",
+                  lambda mm: mm.group(1) + mm.group(2) + PKG + mm.group(2),
+                  s,
+              )
+              s = re.sub(r"^[ \t]*applicationIdSuffix[^\n]*\n", "", s, flags=re.M)
+              s = re.sub(
+                  r"(resValue\s*\(?\s*[\"']string[\"']\s*,\s*[\"']AppName[\"']\s*,\s*[\"'])[^\"']*([\"'])",
+                  lambda mm: mm.group(1) + NAME + mm.group(2),
+                  s,
+              )
+              if s != o:
+                  gp.write_text(s, encoding="utf-8")
+                  print("изменён", gp)
+              for ln in s.splitlines():
+                  if "applicationId" in ln or "AppName" in ln:
+                      print("   ", gp, ":", ln.strip())
+
+          # 4. Название в strings.xml
+          xmls = list(pathlib.Path("TMessagesProj_App").rglob("strings.xml"))
+          xmls.append(pathlib.Path("TMessagesProj/src/main/res/values/strings.xml"))
+          for xp in xmls:
+              if not xp.exists():
+                  continue
+              s = xp.read_text(encoding="utf-8")
+              s2, n = re.subn(r'(<string name="AppName"[^>]*>)[^<]*(</string>)', r"\1SaikoGram\2", s)
+              if n:
+                  xp.write_text(s2, encoding="utf-8")
+                  print("название изменено в", xp)
           EOF
 
       - name: Патчи SaikoGram
         run: python3 patch.py
 
       - name: Принять лицензии Android SDK
-        run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
-
-      - name: Сборка
-        run: |
-          chmod +x gradlew
-          ./gradlew :TMessagesProj_App:assembleAfatDebug
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: apk
-          path: "**/*.apk"
+        run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdk
