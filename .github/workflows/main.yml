@@ -241,7 +241,6 @@ jobs:
               sys.exit(1)
 
 
-          # 1. Хук отправки сообщений
           p = pathlib.Path("TMessagesProj/src/main/java/org/telegram/messenger/SendMessagesHelper.java")
           s = p.read_text(encoding="utf-8")
           m = re.search(
@@ -259,7 +258,6 @@ jobs:
           p.write_text(s, encoding="utf-8")
           print("хук отправки добавлен, строка:", s[: m.start()].count("\n") + 1)
 
-          # 2. Движок JavaScript (Rhino)
           p = pathlib.Path("TMessagesProj/build.gradle")
           s = p.read_text(encoding="utf-8")
           m = re.search(r"^dependencies\s*\{", s, re.M)
@@ -269,46 +267,46 @@ jobs:
           p.write_text(s, encoding="utf-8")
           print("Rhino подключён")
 
-          # 3. Имя пакета и название приложения во всех gradle-файлах
-          files = []
           for root, dirs, names in os.walk("."):
               dirs[:] = [d for d in dirs if d not in (".git", "jni", "build", ".gradle")]
               for n in names:
-                  if n.endswith(".gradle") or n.endswith(".gradle.kts"):
-                      files.append(pathlib.Path(root) / n)
+                  if not (n.endswith(".gradle") or n.endswith(".gradle.kts")):
+                      continue
+                  gp = pathlib.Path(root) / n
+                  s = gp.read_text(encoding="utf-8")
+                  o = s
+                  s = re.sub(
+                      r"(applicationId\s*=?\s*)([\"'])[^\"']*\2",
+                      lambda mm: mm.group(1) + mm.group(2) + PKG + mm.group(2),
+                      s,
+                  )
+                  s = re.sub(r"^[ \t]*applicationIdSuffix[^\n]*\n", "", s, flags=re.M)
+                  if s != o:
+                      gp.write_text(s, encoding="utf-8")
+                      print("пакет изменён в", gp)
 
-          for gp in files:
-              s = gp.read_text(encoding="utf-8")
-              o = s
-              s = re.sub(
-                  r"(applicationId\s*=?\s*)([\"'])[^\"']*\2",
-                  lambda mm: mm.group(1) + mm.group(2) + PKG + mm.group(2),
-                  s,
-              )
-              s = re.sub(r"^[ \t]*applicationIdSuffix[^\n]*\n", "", s, flags=re.M)
-              s = re.sub(
-                  r"(resValue\s*\(?\s*[\"']string[\"']\s*,\s*[\"']AppName[\"']\s*,\s*[\"'])[^\"']*([\"'])",
-                  lambda mm: mm.group(1) + NAME + mm.group(2),
-                  s,
-              )
-              if s != o:
-                  gp.write_text(s, encoding="utf-8")
-                  print("изменён", gp)
-              for ln in s.splitlines():
-                  if "applicationId" in ln or "AppName" in ln:
-                      print("   ", gp, ":", ln.strip())
-
-          # 4. Название в strings.xml
-          xmls = list(pathlib.Path("TMessagesProj_App").rglob("strings.xml"))
-          xmls.append(pathlib.Path("TMessagesProj/src/main/res/values/strings.xml"))
-          for xp in xmls:
-              if not xp.exists():
+          changed = 0
+          for base in ("TMessagesProj", "TMessagesProj_App", "TMessagesProj_Modules"):
+              if not os.path.isdir(base):
                   continue
-              s = xp.read_text(encoding="utf-8")
-              s2, n = re.subn(r'(<string name="AppName"[^>]*>)[^<]*(</string>)', r"\1SaikoGram\2", s)
-              if n:
-                  xp.write_text(s2, encoding="utf-8")
-                  print("название изменено в", xp)
+              for root, dirs, names in os.walk(base):
+                  dirs[:] = [d for d in dirs if d not in ("jni", "build", ".gradle", ".git")]
+                  for n in names:
+                      if not (n.endswith(".xml") or n.endswith(".gradle") or n.endswith(".kts")):
+                          continue
+                      fp = pathlib.Path(root) / n
+                      try:
+                          s = fp.read_text(encoding="utf-8")
+                      except Exception:
+                          continue
+                      o = s
+                      s = re.sub(r'(<string name="AppName"[^>]*>)[^<]*(</string>)', r"\1" + NAME + r"\2", s)
+                      s = s.replace("Telegram Beta", NAME)
+                      if s != o:
+                          fp.write_text(s, encoding="utf-8")
+                          print("название изменено в", fp)
+                          changed += 1
+          print("файлов с изменённым названием:", changed)
           EOF
 
       - name: Патчи SaikoGram
@@ -321,9 +319,16 @@ jobs:
       - name: Сборка
         run: |
           chmod +x gradlew
-          ./gradlew :TMessagesProj_App:assembleAfatDebug -Pandroid.injected.build.abi=arm64-v8a
+          ./gradlew :TMessagesProj_App:assembleAfatDebug
+
+      - name: Собрать готовый APK
+        run: |
+          mkdir -p out
+          find . -name '*.apk' -path '*/outputs/*' -exec cp {} out/ \;
+          [ -n "$(ls out)" ] || find . -name '*.apk' -not -path './out/*' -exec cp {} out/ \;
+          ls -la out
 
       - uses: actions/upload-artifact@v4
         with:
           name: apk
-          path: "**/*.apk"
+          path: out/*.apk
