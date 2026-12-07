@@ -25,6 +25,238 @@ jobs:
           sed -i 's/APP_HASH = "[^"]*";/APP_HASH = "${{ secrets.TG_API_HASH }}";/' TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java
           sed -i -E 's/applicationId[ =]+"[^"]*"/applicationId "com.saikogram.app"/' TMessagesProj_App/build.gradle
 
+      - name: Создать файлы SaikoGram
+        run: |
+          mkdir -p TMessagesProj/src/main/java/org/telegram/saiko
+          mkdir -p TMessagesProj/src/main/assets/plugins
+
+          cat > TMessagesProj/src/main/java/org/telegram/saiko/PluginManager.java << 'EOF'
+          package org.telegram.saiko;
+
+          import android.content.Context;
+          import android.content.res.AssetManager;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.util.Log;
+          import android.widget.Toast;
+
+          import org.mozilla.javascript.Function;
+          import org.mozilla.javascript.Scriptable;
+          import org.mozilla.javascript.ScriptableObject;
+          import org.telegram.messenger.ApplicationLoader;
+
+          import java.io.ByteArrayOutputStream;
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.InputStream;
+          import java.nio.charset.StandardCharsets;
+          import java.util.List;
+          import java.util.concurrent.CopyOnWriteArrayList;
+
+          public class PluginManager {
+              private static final String TAG = "SaikoGram";
+
+              private static class Plugin {
+                  String file;
+                  Scriptable scope;
+                  Scriptable obj;
+              }
+
+              public static class Api {
+                  private final String file;
+
+                  public Api(String file) {
+                      this.file = file;
+                  }
+
+                  public void toast(final String text) {
+                      new Handler(Looper.getMainLooper()).post(new Runnable() {
+                          public void run() {
+                              Toast.makeText(ApplicationLoader.applicationContext, text, Toast.LENGTH_SHORT).show();
+                          }
+                      });
+                  }
+
+                  public void log(String text) {
+                      Log.d(TAG, "[" + file + "] " + text);
+                  }
+              }
+
+              private static final String PRELUDE =
+                      "var __plugin = null;"
+                      + "function register(p) { __plugin = p; }"
+                      + "function toast(t) { api.toast(String(t)); }"
+                      + "function log(t) { api.log(String(t)); }\n";
+
+              private static final List<Plugin> plugins = new CopyOnWriteArrayList<>();
+              private static boolean loaded = false;
+
+              private static String readAll(InputStream in) throws Exception {
+                  ByteArrayOutputStream out = new ByteArrayOutputStream();
+                  byte[] buf = new byte[4096];
+                  int n;
+                  while ((n = in.read(buf)) > 0) {
+                      out.write(buf, 0, n);
+                  }
+                  return new String(out.toByteArray(), StandardCharsets.UTF_8);
+              }
+
+              private static synchronized void ensureLoaded() {
+                  if (loaded) return;
+                  Context ctx = ApplicationLoader.applicationContext;
+                  if (ctx == null) return;
+                  loaded = true;
+                  try {
+                      AssetManager am = ctx.getAssets();
+                      String[] names = am.list("plugins");
+                      if (names != null) {
+                          for (String n : names) {
+                              if (!n.endsWith(".js")) continue;
+                              InputStream in = am.open("plugins/" + n);
+                              try {
+                                  load(n, readAll(in));
+                              } finally {
+                                  in.close();
+                              }
+                          }
+                      }
+                  } catch (Throwable t) {
+                      Log.e(TAG, "assets load error", t);
+                  }
+                  try {
+                      File[] files = new File(ctx.getFilesDir(), "plugins").listFiles();
+                      if (files != null) {
+                          for (File f : files) {
+                              if (!f.getName().endsWith(".js")) continue;
+                              InputStream in = new FileInputStream(f);
+                              try {
+                                  load(f.getName(), readAll(in));
+                              } finally {
+                                  in.close();
+                              }
+                          }
+                      }
+                  } catch (Throwable t) {
+                      Log.e(TAG, "files load error", t);
+                  }
+              }
+
+              private static void load(String file, String code) {
+                  org.mozilla.javascript.Context cx = org.mozilla.javascript.Context.enter();
+                  try {
+                      cx.setOptimizationLevel(-1);
+                      ScriptableObject scope = cx.initStandardObjects();
+                      ScriptableObject.putProperty(scope, "api",
+                              org.mozilla.javascript.Context.javaToJS(new Api(file), scope));
+                      cx.evaluateString(scope, PRELUDE + code, file, 1, null);
+                      Object p = scope.get("__plugin", scope);
+                      if (p instanceof Scriptable) {
+                          Plugin pl = new Plugin();
+                          pl.file = file;
+                          pl.scope = scope;
+                          pl.obj = (Scriptable) p;
+                          plugins.add(pl);
+                          Log.d(TAG, "plugin loaded: " + file);
+                      } else {
+                          Log.w(TAG, file + ": register() was not called");
+                      }
+                  } catch (Throwable t) {
+                      Log.e(TAG, "plugin error " + file, t);
+                  } finally {
+                      org.mozilla.javascript.Context.exit();
+                  }
+              }
+
+              public static String onSendMessage(String text) {
+                  if (text == null) return null;
+                  try {
+                      ensureLoaded();
+                  } catch (Throwable t) {
+                      return text;
+                  }
+                  String result = text;
+                  for (Plugin p : plugins) {
+                      org.mozilla.javascript.Context cx = org.mozilla.javascript.Context.enter();
+                      try {
+                          cx.setOptimizationLevel(-1);
+                          Object fn = ScriptableObject.getProperty(p.obj, "onSendMessage");
+                          if (fn instanceof Function) {
+                              Object r = ((Function) fn).call(cx, p.scope, p.obj, new Object[]{result});
+                              if (r instanceof CharSequence) {
+                                  result = r.toString();
+                              }
+                          }
+                      } catch (Throwable t) {
+                          Log.e(TAG, "hook error in " + p.file, t);
+                      } finally {
+                          org.mozilla.javascript.Context.exit();
+                      }
+                  }
+                  return result;
+              }
+          }
+          EOF
+
+          cat > TMessagesProj/src/main/assets/plugins/hello.js << 'EOF'
+          register({
+            name: "Hello",
+            version: "1.0",
+            onSendMessage: function (text) {
+              return text + " 👋";
+            }
+          });
+          EOF
+
+          cat > patch.py << 'EOF'
+          import re
+          import sys
+          import pathlib
+
+
+          def die(msg):
+              print("ОШИБКА ПАТЧА:", msg)
+              sys.exit(1)
+
+
+          p = pathlib.Path("TMessagesProj/src/main/java/org/telegram/messenger/SendMessagesHelper.java")
+          s = p.read_text(encoding="utf-8")
+          m = re.search(
+              r"(?:public\s+)?(?:static\s+)?void\s+sendMessage\(\s*(?:final\s+)?SendMessageParams\s+(\w+)\s*\)\s*\{",
+              s,
+          )
+          if not m:
+              die("не нашёл sendMessage(SendMessageParams) в SendMessagesHelper.java")
+          v = m.group(1)
+          hook = (
+              "\n        if (%s.message != null) { %s.message = "
+              "org.telegram.saiko.PluginManager.onSendMessage(%s.message); }\n" % (v, v, v)
+          )
+          s = s[: m.end()] + hook + s[m.end():]
+          p.write_text(s, encoding="utf-8")
+          print("хук отправки добавлен")
+
+          p = pathlib.Path("TMessagesProj/build.gradle")
+          s = p.read_text(encoding="utf-8")
+          m = re.search(r"^dependencies\s*\{", s, re.M)
+          if not m:
+              die("не нашёл блок dependencies в TMessagesProj/build.gradle")
+          s = s[: m.end()] + "\n    implementation 'org.mozilla:rhino:1.7.14'" + s[m.end():]
+          p.write_text(s, encoding="utf-8")
+          print("Rhino подключён")
+
+          p = pathlib.Path("TMessagesProj/src/main/res/values/strings.xml")
+          s = p.read_text(encoding="utf-8")
+          s2, n = re.subn(r'(<string name="AppName"[^>]*>)[^<]*(</string>)', r"\1SaikoGram\2", s)
+          if n == 0:
+              print("ПРЕДУПРЕЖДЕНИЕ: AppName не найден, название не изменено")
+          else:
+              p.write_text(s2, encoding="utf-8")
+              print("название изменено")
+          EOF
+
+      - name: Патчи SaikoGram
+        run: python3 patch.py
+
       - name: Принять лицензии Android SDK
         run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
 
