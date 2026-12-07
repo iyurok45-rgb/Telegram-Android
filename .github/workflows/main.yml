@@ -27,13 +27,11 @@ jobs:
       - name: Создать файлы SaikoGram
         run: |
           mkdir -p TMessagesProj/src/main/java/org/telegram/saiko
-          mkdir -p TMessagesProj/src/main/assets/plugins
 
           cat > TMessagesProj/src/main/java/org/telegram/saiko/PluginManager.java << 'EOF'
           package org.telegram.saiko;
 
           import android.content.Context;
-          import android.content.res.AssetManager;
           import android.os.Handler;
           import android.os.Looper;
           import android.util.Log;
@@ -47,15 +45,42 @@ jobs:
           import java.io.ByteArrayOutputStream;
           import java.io.File;
           import java.io.FileInputStream;
+          import java.io.FileOutputStream;
           import java.io.InputStream;
+          import java.lang.reflect.Field;
+          import java.lang.reflect.Method;
           import java.nio.charset.StandardCharsets;
           import java.util.List;
+          import java.util.TreeSet;
           import java.util.concurrent.CopyOnWriteArrayList;
 
           public class PluginManager {
               private static final String TAG = "SaikoGram";
-              private static final boolean DIAG = true;
               private static volatile String lastError = "";
+              private static volatile boolean commandFlag = false;
+              private static boolean loaded = false;
+              private static ScriptableObject consoleScope = null;
+              private static final List<Plugin> plugins = new CopyOnWriteArrayList<>();
+
+              private static final String HELP = "SaikoGram commands:\n"
+                      + ".sg status\n"
+                      + ".sg list\n"
+                      + ".sg run <code>\n"
+                      + ".sg install <Name> <code>\n"
+                      + ".sg remove <Name>";
+
+              private static final String PRELUDE =
+                      "var __plugin = null;\n"
+                      + "function register(p) { __plugin = p; }\n"
+                      + "function toast(t) { api.toast(String(t)); }\n"
+                      + "function log(t) { api.log(String(t)); }\n"
+                      + "function fields(c) { return String(api.fields(c)); }\n"
+                      + "function methods(c) { return String(api.methods(c)); }\n"
+                      + "function getStatic(c, n) { return api.getStatic(c, n); }\n"
+                      + "function setStatic(c, n, v) { api.setStatic(c, n, v); }\n"
+                      + "function getField(o, n) { return api.getField(o, n); }\n"
+                      + "function setField(o, n, v) { api.setField(o, n, v); }\n"
+                      + "function ui(f) { api.ui(f); }\n";
 
               private static class Plugin {
                   String file;
@@ -81,23 +106,118 @@ jobs:
                   public void log(String text) {
                       Log.d(TAG, "[" + file + "] " + text);
                   }
+
+                  public String fields(String className) {
+                      try {
+                          Class<?> c = Class.forName(className, false, PluginManager.class.getClassLoader());
+                          StringBuilder sb = new StringBuilder();
+                          for (Field f : c.getDeclaredFields()) {
+                              sb.append(f.getName()).append(':').append(f.getType().getSimpleName()).append(", ");
+                          }
+                          return sb.toString();
+                      } catch (Throwable t) {
+                          return "ERR " + t;
+                      }
+                  }
+
+                  public String methods(String className) {
+                      try {
+                          Class<?> c = Class.forName(className, false, PluginManager.class.getClassLoader());
+                          TreeSet<String> set = new TreeSet<>();
+                          for (Method m : c.getDeclaredMethods()) {
+                              set.add(m.getName() + "/" + m.getParameterTypes().length);
+                          }
+                          return set.toString();
+                      } catch (Throwable t) {
+                          return "ERR " + t;
+                      }
+                  }
+
+                  public Object getStatic(String className, String name) throws Exception {
+                      Class<?> c = Class.forName(className, false, PluginManager.class.getClassLoader());
+                      return findField(c, name).get(null);
+                  }
+
+                  public void setStatic(String className, String name, Object value) throws Exception {
+                      Class<?> c = Class.forName(className, false, PluginManager.class.getClassLoader());
+                      Field f = findField(c, name);
+                      f.set(null, convert(f.getType(), value));
+                  }
+
+                  public Object getField(Object obj, String name) throws Exception {
+                      return findField(obj.getClass(), name).get(obj);
+                  }
+
+                  public void setField(Object obj, String name, Object value) throws Exception {
+                      Field f = findField(obj.getClass(), name);
+                      f.set(obj, convert(f.getType(), value));
+                  }
+
+                  public void ui(final Function f) {
+                      new Handler(Looper.getMainLooper()).post(new Runnable() {
+                          public void run() {
+                              org.mozilla.javascript.Context cx = enter();
+                              try {
+                                  Scriptable s = f.getParentScope();
+                                  f.call(cx, s, s, new Object[0]);
+                              } catch (Throwable t) {
+                                  err("ui", t);
+                              } finally {
+                                  org.mozilla.javascript.Context.exit();
+                              }
+                          }
+                      });
+                  }
               }
 
-              private static final String PRELUDE =
-                      "var __plugin = null;"
-                      + "function register(p) { __plugin = p; }"
-                      + "function toast(t) { api.toast(String(t)); }"
-                      + "function log(t) { api.log(String(t)); }\n";
+              private static Field findField(Class<?> c, String name) throws NoSuchFieldException {
+                  for (Class<?> k = c; k != null; k = k.getSuperclass()) {
+                      try {
+                          Field f = k.getDeclaredField(name);
+                          f.setAccessible(true);
+                          return f;
+                      } catch (NoSuchFieldException ignored) {
+                      }
+                  }
+                  throw new NoSuchFieldException(name);
+              }
 
-              private static final List<Plugin> plugins = new CopyOnWriteArrayList<>();
-              private static boolean loaded = false;
+              private static Object convert(Class<?> t, Object v) {
+                  if (v instanceof Number) {
+                      Number n = (Number) v;
+                      if (t == long.class || t == Long.class) return n.longValue();
+                      if (t == int.class || t == Integer.class) return n.intValue();
+                      if (t == double.class || t == Double.class) return n.doubleValue();
+                      if (t == float.class || t == Float.class) return n.floatValue();
+                  }
+                  if (t == String.class && v != null) return v.toString();
+                  return v;
+              }
+
+              private static String shortErr(Throwable t) {
+                  String m = String.valueOf(t).replace('\n', ' ').replace('\r', ' ');
+                  if (m.length() > 200) m = m.substring(0, 200);
+                  return m;
+              }
 
               private static void err(String where, Throwable t) {
-                  String m = where + ": " + t;
-                  m = m.replace('\n', ' ').replace('\r', ' ');
-                  if (m.length() > 150) m = m.substring(0, 150);
-                  lastError = m;
-                  Log.e(TAG, m, t);
+                  lastError = where + ": " + shortErr(t);
+                  Log.e(TAG, lastError, t);
+              }
+
+              private static org.mozilla.javascript.Context enter() {
+                  org.mozilla.javascript.Context cx = org.mozilla.javascript.Context.enter();
+                  cx.setOptimizationLevel(-1);
+                  cx.setApplicationClassLoader(PluginManager.class.getClassLoader());
+                  return cx;
+              }
+
+              private static ScriptableObject newScope(org.mozilla.javascript.Context cx, String file) {
+                  ScriptableObject scope = cx.initStandardObjects();
+                  ScriptableObject.putProperty(scope, "api",
+                          org.mozilla.javascript.Context.javaToJS(new Api(file), scope));
+                  cx.evaluateString(scope, PRELUDE, "prelude", 1, null);
+                  return scope;
               }
 
               private static String readAll(InputStream in) throws Exception {
@@ -110,76 +230,141 @@ jobs:
                   return new String(out.toByteArray(), StandardCharsets.UTF_8);
               }
 
-              private static synchronized void ensureLoaded() {
-                  if (loaded) return;
-                  Context ctx = ApplicationLoader.applicationContext;
-                  if (ctx == null) {
-                      lastError = "ctx null";
-                      return;
-                  }
-                  loaded = true;
-                  try {
-                      AssetManager am = ctx.getAssets();
-                      String[] names = am.list("plugins");
-                      if (names == null || names.length == 0) {
-                          lastError = "no assets/plugins";
-                      } else {
-                          for (String n : names) {
-                              if (!n.endsWith(".js")) continue;
-                              InputStream in = am.open("plugins/" + n);
-                              try {
-                                  load(n, readAll(in));
-                              } finally {
-                                  in.close();
-                              }
-                          }
-                      }
-                  } catch (Throwable t) {
-                      err("assets", t);
-                  }
-                  try {
-                      File[] files = new File(ctx.getFilesDir(), "plugins").listFiles();
-                      if (files != null) {
-                          for (File f : files) {
-                              if (!f.getName().endsWith(".js")) continue;
-                              InputStream in = new FileInputStream(f);
-                              try {
-                                  load(f.getName(), readAll(in));
-                              } finally {
-                                  in.close();
-                              }
-                          }
-                      }
-                  } catch (Throwable t) {
-                      err("files", t);
+              private static File pluginsDir() {
+                  File d = new File(ApplicationLoader.applicationContext.getFilesDir(), "plugins");
+                  d.mkdirs();
+                  return d;
+              }
+
+              private static String fixText(String s) {
+                  return s.replace("\u201C", "\"").replace("\u201D", "\"")
+                          .replace("\u2018", "'").replace("\u2019", "'")
+                          .replace("\u00A0", " ");
+              }
+
+              private static void removePlugin(String file) {
+                  for (Plugin p : plugins) {
+                      if (p.file.equals(file)) plugins.remove(p);
                   }
               }
 
-              private static void load(String file, String code) {
-                  org.mozilla.javascript.Context cx = org.mozilla.javascript.Context.enter();
+              private static String loadPlugin(String file, String code) {
+                  org.mozilla.javascript.Context cx = enter();
                   try {
-                      cx.setOptimizationLevel(-1);
-                      ScriptableObject scope = cx.initStandardObjects();
-                      ScriptableObject.putProperty(scope, "api",
-                              org.mozilla.javascript.Context.javaToJS(new Api(file), scope));
-                      cx.evaluateString(scope, PRELUDE + code, file, 1, null);
+                      ScriptableObject scope = newScope(cx, file);
+                      cx.evaluateString(scope, code, file, 1, null);
                       Object p = scope.get("__plugin", scope);
-                      if (p instanceof Scriptable) {
-                          Plugin pl = new Plugin();
-                          pl.file = file;
-                          pl.scope = scope;
-                          pl.obj = (Scriptable) p;
-                          plugins.add(pl);
-                          Log.d(TAG, "plugin loaded: " + file);
-                      } else {
-                          lastError = file + ": register() not called";
-                          Log.w(TAG, lastError);
-                      }
+                      if (!(p instanceof Scriptable)) return "register() was not called";
+                      removePlugin(file);
+                      Plugin pl = new Plugin();
+                      pl.file = file;
+                      pl.scope = scope;
+                      pl.obj = (Scriptable) p;
+                      plugins.add(pl);
+                      return null;
                   } catch (Throwable t) {
                       err("load " + file, t);
+                      return shortErr(t);
                   } finally {
                       org.mozilla.javascript.Context.exit();
                   }
+              }
+
+              private static synchronized void ensureLoaded() {
+                  if (loaded) return;
+                  if (ApplicationLoader.applicationContext == null) return;
+                  loaded = true;
+                  File[] files = pluginsDir().listFiles();
+                  if (files == null) return;
+                  for (File f : files) {
+                      if (!f.getName().endsWith(".js")) continue;
+                      try {
+                          InputStream in = new FileInputStream(f);
+                          String code;
+                          try {
+                              code = readAll(in);
+                          } finally {
+                              in.close();
+                          }
+                          String er = loadPlugin(f.getName(), code);
+                          if (er != null) lastError = f.getName() + ": " + er;
+                      } catch (Throwable t) {
+                          err("read " + f.getName(), t);
+                      }
+                  }
+              }
+
+              private static String runCode(String code) {
+                  if (code.isEmpty()) return "Example: .sg run 2+2";
+                  org.mozilla.javascript.Context cx = enter();
+                  try {
+                      if (consoleScope == null) consoleScope = newScope(cx, "console");
+                      Object r = cx.evaluateString(consoleScope, code, "console", 1, null);
+                      String s = org.mozilla.javascript.Context.toString(r);
+                      if (s.length() > 3000) s = s.substring(0, 3000) + "...";
+                      return "\u25B6 " + s;
+                  } catch (Throwable t) {
+                      err("run", t);
+                      return "\u274C " + shortErr(t);
+                  } finally {
+                      org.mozilla.javascript.Context.exit();
+                  }
+              }
+
+              private static String command(String text) throws Exception {
+                  String body = text.substring(3).trim();
+                  int i = 0;
+                  while (i < body.length() && !Character.isWhitespace(body.charAt(i))) i++;
+                  String cmd = body.substring(0, i).toLowerCase();
+                  String rest = body.substring(i).trim();
+
+                  if (cmd.isEmpty() || cmd.equals("status")) {
+                      return "SaikoGram OK. Plugins: " + plugins.size()
+                              + (lastError.isEmpty() ? "" : "\nLast error: " + lastError);
+                  }
+                  if (cmd.equals("list")) {
+                      if (plugins.isEmpty()) return "No plugins installed";
+                      StringBuilder sb = new StringBuilder("Plugins: ");
+                      for (Plugin p : plugins) sb.append(p.file).append(' ');
+                      return sb.toString().trim();
+                  }
+                  if (cmd.equals("run")) {
+                      return runCode(fixText(rest));
+                  }
+                  if (cmd.equals("install")) {
+                      int j = 0;
+                      while (j < rest.length() && !Character.isWhitespace(rest.charAt(j))) j++;
+                      String name = rest.substring(0, j);
+                      String code = fixText(rest.substring(j).trim());
+                      if (!name.matches("[A-Za-z0-9_-]{1,40}")) {
+                          return "\u274C Name: latin letters, digits, _ and -  (example: .sg install Hello code)";
+                      }
+                      if (code.isEmpty()) return "\u274C Put plugin code after the name";
+                      String file = name + ".js";
+                      String er = loadPlugin(file, code);
+                      if (er != null) return "\u274C Not installed: " + er;
+                      FileOutputStream out = new FileOutputStream(new File(pluginsDir(), file));
+                      try {
+                          out.write(code.getBytes(StandardCharsets.UTF_8));
+                      } finally {
+                          out.close();
+                      }
+                      return "\u2705 Plugin " + name + " installed";
+                  }
+                  if (cmd.equals("remove")) {
+                      if (!rest.matches("[A-Za-z0-9_-]{1,40}")) return "\u274C Usage: .sg remove Name";
+                      String file = rest + ".js";
+                      boolean d = new File(pluginsDir(), file).delete();
+                      removePlugin(file);
+                      return d ? "\u2705 Plugin " + rest + " removed" : "Plugin not found: " + rest;
+                  }
+                  return HELP;
+              }
+
+              public static boolean consumeCommandFlag() {
+                  boolean b = commandFlag;
+                  commandFlag = false;
+                  return b;
               }
 
               public static String onSendMessage(String text) {
@@ -189,11 +374,20 @@ jobs:
                   } catch (Throwable t) {
                       err("ensureLoaded", t);
                   }
+                  String trimmed = text.trim();
+                  if (trimmed.matches("(?is)\\.sg(\\s.*)?")) {
+                      commandFlag = true;
+                      try {
+                          return command(trimmed);
+                      } catch (Throwable t) {
+                          err("command", t);
+                          return "\u274C " + shortErr(t);
+                      }
+                  }
                   String result = text;
                   for (Plugin p : plugins) {
-                      org.mozilla.javascript.Context cx = org.mozilla.javascript.Context.enter();
+                      org.mozilla.javascript.Context cx = enter();
                       try {
-                          cx.setOptimizationLevel(-1);
                           Object fn = ScriptableObject.getProperty(p.obj, "onSendMessage");
                           if (fn instanceof Function) {
                               Object r = ((Function) fn).call(cx, p.scope, p.obj, new Object[]{result});
@@ -207,23 +401,9 @@ jobs:
                           org.mozilla.javascript.Context.exit();
                       }
                   }
-                  if (DIAG) {
-                      result = result + " [SG:" + plugins.size()
-                              + (lastError.isEmpty() ? "" : " ERR " + lastError) + "]";
-                  }
                   return result;
               }
           }
-          EOF
-
-          cat > TMessagesProj/src/main/assets/plugins/hello.js << 'EOF'
-          register({
-            name: "Hello",
-            version: "1.0",
-            onSendMessage: function (text) {
-              return text + " 👋";
-            }
-          });
           EOF
 
           cat > patch.py << 'EOF'
@@ -243,6 +423,9 @@ jobs:
 
           p = pathlib.Path("TMessagesProj/src/main/java/org/telegram/messenger/SendMessagesHelper.java")
           s = p.read_text(encoding="utf-8")
+          ci = s.find("class SendMessageParams")
+          seg = s[ci:ci + 8000] if ci >= 0 else ""
+          has_entities = re.search(r"ArrayList<TLRPC\.MessageEntity>\s+entities\s*;", seg) is not None
           m = re.search(
               r"(?:public\s+)?(?:static\s+)?void\s+sendMessage\(\s*(?:final\s+)?SendMessageParams\s+(\w+)\s*\)\s*\{",
               s,
@@ -250,22 +433,26 @@ jobs:
           if not m:
               die("не нашёл sendMessage(SendMessageParams) в SendMessagesHelper.java")
           v = m.group(1)
+          if has_entities:
+              clear = "if (org.telegram.saiko.PluginManager.consumeCommandFlag()) { %s.entities = null; } " % v
+          else:
+              clear = "org.telegram.saiko.PluginManager.consumeCommandFlag(); "
           hook = (
-              "\n        if (%s.message != null) { %s.message = "
-              "org.telegram.saiko.PluginManager.onSendMessage(%s.message); }\n" % (v, v, v)
+              "\n        if (%s.message != null) { String __sg = org.telegram.saiko.PluginManager.onSendMessage(%s.message); %s%s.message = __sg; }\n"
+              % (v, v, clear, v)
           )
           s = s[: m.end()] + hook + s[m.end():]
           p.write_text(s, encoding="utf-8")
-          print("хук отправки добавлен, строка:", s[: m.start()].count("\n") + 1)
+          print("хук отправки добавлен, строка:", s[: m.start()].count("\n") + 1, "entities:", has_entities)
 
           p = pathlib.Path("TMessagesProj/build.gradle")
           s = p.read_text(encoding="utf-8")
           m = re.search(r"^dependencies\s*\{", s, re.M)
           if not m:
               die("не нашёл блок dependencies в TMessagesProj/build.gradle")
-          s = s[: m.end()] + "\n    implementation 'org.mozilla:rhino:1.7.14'" + s[m.end():]
+          s = s[: m.end()] + "\n    implementation 'org.mozilla:rhino:1.7.13'" + s[m.end():]
           p.write_text(s, encoding="utf-8")
-          print("Rhino подключён")
+          print("Rhino 1.7.13 подключён")
 
           for root, dirs, names in os.walk("."):
               dirs[:] = [d for d in dirs if d not in (".git", "jni", "build", ".gradle")]
